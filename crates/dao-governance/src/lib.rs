@@ -318,6 +318,18 @@ pub trait SorobanForgeDaoGovernance {
         limit: u32,
     ) -> Result<soroban_sdk::Vec<Proposal>, soroban_forge_shared_utils::ForgeError>;
 
+    /// Read the ids of proposals whose current status matches `state` (read-only view).
+    ///
+    /// Examines at most `limit` consecutive proposal ids after `offset` and
+    /// returns those whose [`ProposalStatus::state`], as reported by
+    /// `get_proposal_status`, equals `state`.
+    fn get_proposal_ids_by_status(
+        env: Env,
+        state: ProposalState,
+        offset: u32,
+        limit: u32,
+    ) -> Result<soroban_sdk::Vec<u64>, soroban_forge_shared_utils::ForgeError>;
+
     /// Check whether a voter has already cast a vote on a proposal (read-only view).
     fn has_voted(
         env: Env,
@@ -1492,6 +1504,50 @@ impl DaoGovernance {
         }
 
         Ok(proposals)
+    }
+
+    /// Read the ids of proposals whose current status matches `state`
+    /// (read-only view).
+    ///
+    /// The status of each proposal is read through [`Self::get_proposal_status`],
+    /// so the filter always agrees with that view. Work is bounded by the page
+    /// size: at most `limit` consecutive proposal ids after `offset` are
+    /// examined, and the matching ids among them are returned in ascending
+    /// order. A page can therefore be shorter than `limit` (or empty) while
+    /// more matches exist on later pages; keep paging until `offset` reaches
+    /// `get_proposal_count`.
+    ///
+    /// Bounds clamping:
+    /// - `limit == 0` returns `ForgeError::InvalidInput`.
+    /// - If `offset >= total`, returns an empty `Vec`.
+    pub fn get_proposal_ids_by_status(
+        env: Env,
+        state: ProposalState,
+        offset: u32,
+        limit: u32,
+    ) -> Result<soroban_sdk::Vec<u64>, ForgeError> {
+        if limit == 0 {
+            return Err(ForgeError::InvalidInput);
+        }
+
+        let mut ids = soroban_sdk::Vec::new(&env);
+        let total: u64 = env.storage().instance().get(&DataKey::Count).unwrap_or(0);
+        let offset_u64 = u64::from(offset);
+        if offset_u64 >= total {
+            return Ok(ids);
+        }
+
+        let start = offset_u64
+            .checked_add(1)
+            .ok_or(ForgeError::ArithmeticOverflow)?;
+        let end = total.min(offset_u64.saturating_add(u64::from(limit)));
+        for id in start..=end {
+            if Self::get_proposal_status(env.clone(), id)?.state == state {
+                ids.push_back(id);
+            }
+        }
+
+        Ok(ids)
     }
 
     /// Read the immutable vote receipt recorded for `voter` on `proposal_id`.
@@ -5191,6 +5247,174 @@ mod tests {
             &accounts.user1,
             false,
         );
+    }
+
+    /// Ids returned by the status query over a wide page, as a plain `std` vec.
+    fn ids_by_status(
+        client: &SorobanForgeDaoGovernanceClient<'_>,
+        state: ProposalState,
+    ) -> std::vec::Vec<u64> {
+        client
+            .get_proposal_ids_by_status(&state, &0, &100)
+            .iter()
+            .collect()
+    }
+
+    #[test]
+    fn proposal_ids_by_status_cover_every_state_and_follow_time() {
+        let (env, _token, _token_client, contract_id, client, accounts, target_id) = fresh_bond!();
+        let propose = |who: &Address| {
+            client.propose(
+                who,
+                &target_id,
+                &payload(&env),
+                &DURATION,
+                &soroban_sdk::Vec::new(&env),
+                &None,
+            )
+        };
+        let active_id = propose(&accounts.user1);
+        let succeeded_id = propose(&accounts.user1);
+        let defeated_id = propose(&accounts.user2);
+        let executed_id = propose(&accounts.user2);
+        let cancelled_id = propose(&accounts.user3);
+        let queued_id = propose(&accounts.user3);
+
+        client.vote(&succeeded_id, &accounts.user2, &true);
+        client.vote(&defeated_id, &accounts.user3, &false);
+        client.vote(&executed_id, &accounts.user3, &true);
+        client.cancel_proposal(&cancelled_id, &accounts.user3);
+        // `Queued` is reserved and no entrypoint reaches it yet, so write the
+        // state directly to prove the filter handles it.
+        env.as_contract(&contract_id, || {
+            let key = DataKey::Proposal(queued_id);
+            let mut proposal: Proposal = env.storage().persistent().get(&key).unwrap();
+            proposal.state = ProposalState::Queued;
+            env.storage().persistent().set(&key, &proposal);
+        });
+
+        let open = std::vec![active_id, succeeded_id, defeated_id, executed_id];
+        assert_eq!(ids_by_status(&client, ProposalState::Active), open);
+        assert_eq!(
+            ids_by_status(&client, ProposalState::Succeeded),
+            std::vec::Vec::<u64>::new()
+        );
+        assert_eq!(
+            ids_by_status(&client, ProposalState::Defeated),
+            std::vec::Vec::<u64>::new()
+        );
+        assert_eq!(
+            ids_by_status(&client, ProposalState::Executed),
+            std::vec::Vec::<u64>::new()
+        );
+        assert_eq!(
+            ids_by_status(&client, ProposalState::Cancelled),
+            std::vec![cancelled_id]
+        );
+        assert_eq!(
+            ids_by_status(&client, ProposalState::Queued),
+            std::vec![queued_id]
+        );
+
+        // Voting closes, but nobody has finalised yet: the status view still
+        // reports Active, and the query must agree with it.
+        env.ledger().set_timestamp(START + DURATION + 1);
+        assert_eq!(ids_by_status(&client, ProposalState::Active), open);
+        for id in 1..=6u64 {
+            let state = client.get_proposal_status(&id).state;
+            assert!(ids_by_status(&client, state).contains(&id));
+        }
+
+        client.execute(&succeeded_id);
+        client.execute(&defeated_id);
+        client.execute(&executed_id);
+        client.execute(&executed_id);
+
+        assert_eq!(
+            ids_by_status(&client, ProposalState::Active),
+            std::vec![active_id]
+        );
+        assert_eq!(
+            ids_by_status(&client, ProposalState::Succeeded),
+            std::vec![succeeded_id]
+        );
+        assert_eq!(
+            ids_by_status(&client, ProposalState::Defeated),
+            std::vec![defeated_id]
+        );
+        assert_eq!(
+            ids_by_status(&client, ProposalState::Executed),
+            std::vec![executed_id]
+        );
+        assert_eq!(
+            ids_by_status(&client, ProposalState::Cancelled),
+            std::vec![cancelled_id]
+        );
+        assert_eq!(
+            ids_by_status(&client, ProposalState::Queued),
+            std::vec![queued_id]
+        );
+    }
+
+    #[test]
+    fn proposal_ids_by_status_pages_are_bounded_and_validated() {
+        let (env, _token, _token_client, _contract_id, client, accounts, target_id) = fresh_bond!();
+        assert_eq!(
+            ids_by_status(&client, ProposalState::Active),
+            std::vec::Vec::<u64>::new()
+        );
+        for _ in 0..DEFAULT_MAX_ACTIVE_PROPOSALS {
+            client.propose(
+                &accounts.user1,
+                &target_id,
+                &payload(&env),
+                &DURATION,
+                &soroban_sdk::Vec::new(&env),
+                &None,
+            );
+        }
+        let page = |state: ProposalState, offset: u32, limit: u32| -> std::vec::Vec<u64> {
+            client
+                .get_proposal_ids_by_status(&state, &offset, &limit)
+                .iter()
+                .collect()
+        };
+
+        assert_eq!(page(ProposalState::Active, 0, 2), std::vec![1, 2]);
+        assert_eq!(page(ProposalState::Active, 2, 2), std::vec![3, 4]);
+        assert_eq!(page(ProposalState::Active, 4, 2), std::vec![5]);
+        assert_eq!(
+            page(ProposalState::Active, 5, 2),
+            std::vec::Vec::<u64>::new()
+        );
+        assert_eq!(
+            page(ProposalState::Active, u32::MAX, 2),
+            std::vec::Vec::<u64>::new()
+        );
+        assert_eq!(
+            page(ProposalState::Active, 0, u32::MAX),
+            std::vec![1, 2, 3, 4, 5]
+        );
+
+        // The page bounds the ids examined, not the ids returned: a window
+        // that holds non-matching proposals is shorter than `limit`.
+        client.cancel_proposal(&2, &accounts.user1);
+        client.cancel_proposal(&3, &accounts.user1);
+        assert_eq!(page(ProposalState::Active, 0, 3), std::vec![1]);
+        assert_eq!(page(ProposalState::Active, 3, 3), std::vec![4, 5]);
+        assert_eq!(page(ProposalState::Cancelled, 0, 3), std::vec![2, 3]);
+
+        let err = client
+            .try_get_proposal_ids_by_status(&ProposalState::Active, &0, &0)
+            .unwrap_err()
+            .unwrap();
+        assert_eq!(err, ForgeError::InvalidInput);
+
+        let events_before = env.events().all().events().len();
+        let sequence_before = env.ledger().sequence();
+        let _ = page(ProposalState::Active, 0, 5);
+        assert_eq!(env.events().all().events().len(), events_before);
+        assert_eq!(env.ledger().sequence(), sequence_before);
     }
 
     #[test]
