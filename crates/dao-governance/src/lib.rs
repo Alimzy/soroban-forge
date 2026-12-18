@@ -675,6 +675,17 @@ fn bump_entry(env: &Env, key: &DataKey) {
     shared_bump_entry(env, key);
 }
 
+/// Extend the contract instance's TTL to the same 30-day horizon as the
+/// proposal entries. Vote receipts, vote snapshots, proposal snapshots and the
+/// id counter live in instance storage, so without this they could expire
+/// during a long voting period even though the proposal itself is bumped.
+fn bump_instance(env: &Env) {
+    env.storage().instance().extend_ttl(
+        soroban_forge_shared_utils::BUMP_THRESHOLD,
+        soroban_forge_shared_utils::BUMP_AMOUNT,
+    );
+}
+
 /// Instance and persistent storage keys.
 #[contracttype]
 enum DataKey {
@@ -911,6 +922,7 @@ impl DaoGovernance {
         let delay_key = DataKey::VotingDelay(proposal_id);
         env.storage().persistent().set(&delay_key, &delay);
         bump_entry(&env, &delay_key);
+        bump_instance(&env);
 
         env.storage().instance().set(
             &DataKey::ProposalSnapshot(proposal_id),
@@ -1063,6 +1075,7 @@ impl DaoGovernance {
         );
         env.storage().persistent().set(&key, &proposal);
         bump_entry(&env, &key);
+        bump_instance(&env);
         events::vote_cast(&env, proposal_id, &voter, support, weight);
         Ok(())
     }
@@ -1170,6 +1183,7 @@ impl DaoGovernance {
         env.storage().persistent().set(&proposal_key, &proposal);
         bump_entry(&env, &proposal_key);
 
+        bump_instance(&env);
         events::vote_revised(&env, proposal_id, &voter, support, weight);
         Ok(())
     }
@@ -1725,6 +1739,7 @@ impl DaoGovernance {
             return Err(ForgeError::NotFound);
         }
         bump_entry(&env, &key);
+        bump_instance(&env);
         Ok(())
     }
 
@@ -5415,6 +5430,128 @@ mod tests {
         let _ = page(ProposalState::Active, 0, 5);
         assert_eq!(env.events().all().events().len(), events_before);
         assert_eq!(env.ledger().sequence(), sequence_before);
+    }
+
+    /// A 20-day voting period, and its length in 5-second ledgers.
+    const LONG_VOTE: u64 = 20 * 86_400;
+    const LONG_VOTE_LEDGERS: u32 = 345_600;
+
+    #[test]
+    fn ttl_boundary_instance_and_proposal_ttl_cover_long_voting_period() {
+        let (env, _token, _token_client, contract_id, client, accounts, target_id) = fresh_bond!();
+        let proposal_id = client.propose(
+            &accounts.user1,
+            &target_id,
+            &payload(&env),
+            &LONG_VOTE,
+            &soroban_sdk::Vec::new(&env),
+            &None,
+        );
+        client.vote(&proposal_id, &accounts.user2, &true);
+
+        let (proposal_ttl, instance_ttl) = env.as_contract(&contract_id, || {
+            (
+                env.storage()
+                    .persistent()
+                    .get_ttl(&DataKey::Proposal(proposal_id)),
+                env.storage().instance().get_ttl(),
+            )
+        });
+        assert!(
+            proposal_ttl >= LONG_VOTE_LEDGERS,
+            "proposal TTL {proposal_ttl} is shorter than the voting period"
+        );
+        assert!(
+            instance_ttl >= LONG_VOTE_LEDGERS,
+            "instance TTL {instance_ttl} (receipts, snapshots) is shorter than the voting period"
+        );
+    }
+
+    #[test]
+    fn ttl_boundary_touch_extends_proposal_past_original_expiry() {
+        let (env, _token, _token_client, contract_id, client, accounts, target_id) = fresh_bond!();
+        let proposal_id = client.propose(
+            &accounts.user1,
+            &target_id,
+            &payload(&env),
+            &DURATION,
+            &soroban_sdk::Vec::new(&env),
+            &None,
+        );
+        client.vote(&proposal_id, &accounts.user2, &true);
+
+        let key = DataKey::Proposal(proposal_id);
+        let initial_ttl =
+            env.as_contract(&contract_id, || env.storage().persistent().get_ttl(&key));
+        let original_live_until = env.ledger().sequence() + initial_ttl;
+
+        // Last ledger before the configured TTL elapses: still readable.
+        env.ledger().set_sequence_number(original_live_until - 1);
+        assert_eq!(
+            client.get_proposal(&proposal_id).state,
+            ProposalState::Active
+        );
+
+        client.touch_ttl(&proposal_id);
+        let extended_ttl =
+            env.as_contract(&contract_id, || env.storage().persistent().get_ttl(&key));
+        assert_eq!(extended_ttl, soroban_forge_shared_utils::BUMP_AMOUNT);
+
+        // Past the original expiry the keeper-extended entry is still there.
+        env.ledger().set_sequence_number(original_live_until + 1);
+        assert_eq!(
+            client.get_proposal(&proposal_id).state,
+            ProposalState::Active
+        );
+        assert!(client.has_voted(&proposal_id, &accounts.user2));
+    }
+
+    #[test]
+    fn ttl_boundary_receipts_and_snapshots_readable_across_idle_voting_period() {
+        let (env, _token, _token_client, _contract_id, client, accounts, target_id) = fresh_bond!();
+        let proposal_id = client.propose(
+            &accounts.user1,
+            &target_id,
+            &payload(&env),
+            &LONG_VOTE,
+            &soroban_sdk::Vec::new(&env),
+            &None,
+        );
+        client.vote(&proposal_id, &accounts.user2, &true);
+
+        let start_sequence = env.ledger().sequence();
+        let vote_snapshot = client.get_vote_snapshot(&proposal_id, &accounts.user2);
+        let proposal_snapshot = client.get_proposal_snapshot(&proposal_id);
+        let assert_readable = || {
+            assert_eq!(client.get_proposal(&proposal_id).proposal_id, proposal_id);
+            assert!(client.has_voted(&proposal_id, &accounts.user2));
+            let receipt = client.get_vote_receipt(&proposal_id, &accounts.user2);
+            assert!(receipt.has_voted);
+            assert_eq!(receipt.support, Some(true));
+            assert_eq!(receipt.weight, FUNDS);
+            assert_eq!(
+                client.get_vote_snapshot(&proposal_id, &accounts.user2),
+                vote_snapshot
+            );
+            let current = client.get_proposal_snapshot(&proposal_id);
+            assert_eq!(current.snapshot_ledger, proposal_snapshot.snapshot_ledger);
+            assert_eq!(
+                current.snapshot_timestamp,
+                proposal_snapshot.snapshot_timestamp
+            );
+        };
+
+        // No activity at all: jump to the last ledger of the open vote ...
+        env.ledger()
+            .set_sequence_number(start_sequence + LONG_VOTE_LEDGERS - 1);
+        env.ledger().set_timestamp(START + LONG_VOTE - 1);
+        assert_readable();
+
+        // ... and to just after it has closed.
+        env.ledger()
+            .set_sequence_number(start_sequence + LONG_VOTE_LEDGERS + 1);
+        env.ledger().set_timestamp(START + LONG_VOTE + 1);
+        assert_readable();
     }
 
     #[test]
